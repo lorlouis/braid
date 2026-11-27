@@ -82,8 +82,9 @@ pub enum ClientError {
 
 enum ResumeFailure {
     Transport,
-    /// Terminal rather than retried: every attempt meets the same key material.
-    Credentials(String),
+    /// Retried like a dead link: an agent unlocks, a certificate is renewed and a
+    /// key is touched while this client waits. Named so the wait can say why.
+    Credentials,
     Rejected(RejectReason),
     Protocol(braid_proto::DecodeError),
 }
@@ -119,7 +120,8 @@ fn resume_transport(destination: &str, opening: &[u8]) -> Result<Resumed, Resume
         if error.is_transport_loss() {
             let diagnostics = transport.diagnostics();
             if transport::needs_credentials(&diagnostics) {
-                ResumeFailure::Credentials(diagnostics)
+                log!("ssh refused the resume: {diagnostics}");
+                ResumeFailure::Credentials
             } else {
                 ResumeFailure::Transport
             }
@@ -320,18 +322,29 @@ fn read_resume_ack<R: Read>(
 
 const STATUS_TICK: Duration = Duration::from_secs(1);
 
+/// Why the last attempt to get the link back failed, as far as the user can act on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stall {
+    /// Nothing answered: the network's business, and waiting is all there is.
+    Link,
+    /// `ssh` reached the host and was refused, which only the user can change.
+    Credentials,
+}
+
 /// An attached client owns the bottom row of a raw-mode terminal; a forward-only one
 /// writes ordinary lines.
 pub(crate) trait Indicator {
-    fn waiting(&self, since: Duration, dropped: bool) -> Result<(), ClientError>;
+    fn waiting(&self, since: Duration, dropped: bool, stall: Stall) -> Result<(), ClientError>;
     fn clear(&self) -> Result<(), ClientError>;
 }
 
 struct StatusLine<'a, O: Write>(&'a Shared<O>);
 
 impl<O: Write> Indicator for StatusLine<'_, O> {
-    fn waiting(&self, since: Duration, dropped: bool) -> Result<(), ClientError> {
-        self.0.lock()?.status_show(status_size(), since, dropped)?;
+    fn waiting(&self, since: Duration, dropped: bool, stall: Stall) -> Result<(), ClientError> {
+        self.0
+            .lock()?
+            .status_show(status_size(), since, dropped, stall)?;
         Ok(())
     }
 
@@ -376,6 +389,7 @@ fn reconnect<W: FrameSink>(
 ) -> Result<Reconnected, ClientError> {
     let since = Instant::now();
     let mut attempt = 0_u32;
+    let mut stall;
     let opening = reopen.frame()?;
     loop {
         if input.close_requested.load(Ordering::Acquire) {
@@ -388,11 +402,9 @@ fn reconnect<W: FrameSink>(
                 indicator.clear()?;
                 return Ok(Reconnected::Link(replacement));
             }
-            // Retrying is the same refusal on the same key material forever.
-            Err(ResumeFailure::Credentials(message)) => {
+            Err(ResumeFailure::Credentials) => {
                 log!("reconnect attempt {attempt} to {destination}: ssh needs credentials");
-                indicator.clear()?;
-                return Err(ClientError::Ssh(message));
+                stall = Stall::Credentials;
             }
             // The one refusal whose answer is not the same for both clients.
             Err(ResumeFailure::Rejected(RejectReason::UnknownSession)) => {
@@ -409,6 +421,7 @@ fn reconnect<W: FrameSink>(
             // Nothing answered, or an attachment was dropped whose session is still there.
             Err(ResumeFailure::Transport | ResumeFailure::Rejected(_)) => {
                 log!("reconnect attempt {attempt} to {destination}: nothing yet");
+                stall = Stall::Link;
             }
             Err(ResumeFailure::Protocol(error)) => {
                 log!("reconnect attempt {attempt} to {destination}: {error}");
@@ -428,7 +441,7 @@ fn reconnect<W: FrameSink>(
                 break;
             }
             let dropped = input.dropped_input.load(Ordering::Acquire);
-            indicator.waiting(since.elapsed(), dropped)?;
+            indicator.waiting(since.elapsed(), dropped, stall)?;
             thread::sleep(remaining.min(STATUS_TICK));
         }
     }
@@ -626,7 +639,7 @@ pub fn run(
     } else {
         None
     };
-    checkpoint.others = remembered;
+    let asked = previous_state.as_ref().map(|state| state.session_id);
 
     let handshake = open_session(destination, size, &term, command, previous_state)?;
     // Dropping this reaps `ssh`; every path out of this function drops it exactly once.
@@ -636,6 +649,7 @@ pub fn run(
     // A reconnect onto a daemon of another vintage replaces this.
     let mut version = handshake.version;
     let mut state = handshake.state;
+    checkpoint.gone = asked.filter(|asked| *asked != state.session_id);
     checkpoint.force(&state);
 
     let raw = guarded_raw_mode(stdin.as_fd())?;
@@ -709,6 +723,9 @@ pub fn run(
                 // Telling the server alone leaves the predictor drawing against the old
                 // `room`: shrink 200 columns to 40 and the next keystrokes wrap.
                 settle_display.resized();
+                // The emulator reflowed or clipped every row, whether or not the
+                // session's grid moved with it.
+                settle_display.invalidate();
             }
         }))
         .map_err(|_| io::Error::other("resize thread failed"))?;
@@ -946,12 +963,27 @@ pub fn run(
                     Ok(Some(screen)) => {
                         input.repaint_arrived();
                         input.screen_ack(screen.generation, screen.version)?;
-                        // The screen restates the position, so held chunks describe bytes
-                        // it has already painted over.
-                        reorder.clear();
+                        // A screen a datagram delayed past output it predates has just
+                        // painted over that output, which nothing sends again.
+                        let overtaken = screen.next_off.get() < expected.get();
                         expected = screen.next_off;
-                        window = expected.checked_add(CONSUMED_STRIDE).unwrap_or(expected);
                         state.confirm(screen.generation, screen.next_off);
+                        // The screen restates the position: what is held behind it is
+                        // dropped, and a chunk that overtook it continues from it.
+                        while let Some((bytes, cue, echo_ack)) = reorder.take(expected) {
+                            let Some(next) = expected.checked_add(bytes.len()) else {
+                                break;
+                            };
+                            if display.lock()?.output(&bytes, cue, echo_ack)? {
+                                input.request_repaint()?;
+                            }
+                            expected = next;
+                            state.note_output(expected);
+                        }
+                        if overtaken {
+                            input.request_repaint()?;
+                        }
+                        window = expected.checked_add(CONSUMED_STRIDE).unwrap_or(expected);
                         painted = true;
                         if checkpoint.due() {
                             display.lock()?.flush()?;
@@ -1154,6 +1186,14 @@ fn kitty_ctrl_bracket(input: &[u8]) -> Option<(KittyPrefixEvent, usize)> {
     Some((event, INTRO.len() + end + 1))
 }
 
+/// Asked for because the rows are wrong, so neither the model of them nor a
+/// request still unanswered may stand in the way.
+fn repaint_by_hand<W: FrameSink, D: Write>(output: &ClientWriter<W>, display: &Shared<D>) {
+    display.invalidate();
+    output.repaint_arrived();
+    let _ = output.request_repaint();
+}
+
 fn input_loop<R: Read, W: FrameSink, D: Write>(
     mut input: R,
     output: &ClientWriter<W>,
@@ -1207,7 +1247,7 @@ fn input_loop<R: Read, W: FrameSink, D: Write>(
             offset += 1;
             if let Some(prefix) = detach_prefix.take() {
                 match byte {
-                    b'r' => _ = output.request_repaint(),
+                    b'r' => repaint_by_hand(output, display),
                     b'd' | b'.' => {
                         // Typing ahead of the binding is still input, not part of it.
                         if !pending.is_empty() && output.input(&pending).is_err() {
@@ -1446,6 +1486,43 @@ mod tests {
             .as_ref()
             .map(|recorder| recorder.queued.lock().expect("recorder lock").clone())
             .unwrap_or_default()
+    }
+
+    fn repaints_asked(writer: &ClientWriter<Recorder>) -> usize {
+        let mut asked = 0;
+        let mut stream = Cursor::new(written(writer));
+        while let Ok(payload) = braid_proto::read_frame(&mut stream, MAX_FRAME) {
+            if matches!(
+                ClientMessage::decode(&payload, Version::LOCAL),
+                Ok(ClientMessage::RequestRepaint { .. })
+            ) {
+                asked += 1;
+            }
+        }
+        asked
+    }
+
+    /// One request stands for those behind it, but its answer is a screen nothing
+    /// retransmits: a request that stood for ever would be the last one this
+    /// client ever made, with every later gap swallowed behind it.
+    #[test]
+    fn a_repaint_request_stands_for_the_next_only_until_it_has_gone_unanswered() {
+        let writer = stream_writer();
+        writer.request_repaint().expect("asked");
+        writer.request_repaint().expect("deduplicated");
+        assert_eq!(
+            repaints_asked(&writer),
+            1,
+            "one loss asked once per frame behind it"
+        );
+
+        writer.repaint_asked(Duration::from_secs(60));
+        writer.request_repaint().expect("asked again");
+        assert_eq!(repaints_asked(&writer), 2, "an unanswered request latched");
+
+        writer.repaint_arrived();
+        writer.request_repaint().expect("asked");
+        assert_eq!(repaints_asked(&writer), 3);
     }
 
     fn terminal() -> Shared<Vec<u8>> {
@@ -2242,7 +2319,6 @@ mod tests {
         assert_eq!(resumed.session_id, first.session_id);
 
         let mut second_client = Checkpoint::new(Some(path.clone()));
-        second_client.others = second_client.load().expect("readable");
         second_client.force(&second);
         let ids: Vec<SessionId> = load_sessions(&path)
             .expect("readable")
@@ -2253,6 +2329,20 @@ mod tests {
             ids,
             vec![second.session_id, first.session_id],
             "newest first, and nothing forgotten"
+        );
+
+        // The first client is still running and read the file before the second
+        // session existed: its next checkpoint must not write that list back.
+        checkpoint.force(&first);
+        let ids: Vec<SessionId> = load_sessions(&path)
+            .expect("readable")
+            .iter()
+            .map(|state| state.session_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![first.session_id, second.session_id],
+            "a running client's checkpoint erased a session started beside it"
         );
         let _ = fs::remove_dir_all(&root);
     }

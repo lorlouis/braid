@@ -1494,7 +1494,14 @@ impl DatagramWriter {
             // A frame the first hold did not ask about is asked about here, at the
             // size it goes out at: what does not fit raw was cut against what it
             // compresses to, and a packed payload arrived as the bytes it carries.
-            if !last && plan.unasked() && !endpoint.writable(now, wire_bytes.len()) {
+            // Only of a frame the path still carries: one cut for a wider path can
+            // exceed the whole window at its floor, and would park here for ever
+            // ahead of the `TooLarge` that drops it.
+            if !last
+                && plan.unasked()
+                && wire_bytes.len() <= endpoint.payload_limit()
+                && !endpoint.writable(now, wire_bytes.len())
+            {
                 return Ok(Sealing::Blocked);
             }
             if last {

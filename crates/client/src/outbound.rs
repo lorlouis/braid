@@ -5,13 +5,13 @@
 use crate::dgram::DatagramSink;
 use crate::journal::{CommandJournal, Deferred, JournalError};
 use crate::state::{
-    ReconnectState, load_sessions, private_state_dir, save_sessions, sweep_staging,
+    ReconnectState, load_sessions, private_state_dir, remember_session, sweep_staging,
 };
 use crate::transport::Outbox;
 use crate::{ClientError, JOURNAL_CAPACITY, MAX_PENDING_INPUT};
 use braid_proto::{
     ByteOff, ClientMessage, CmdSeq, ForwardTarget, Generation, GridSize, MAX_FORWARD_CHUNK,
-    MAX_INPUT_CHUNK, MIN_DATAGRAM_FRAME, ScreenVersion, StreamId, Version,
+    MAX_INPUT_CHUNK, MIN_DATAGRAM_FRAME, ScreenVersion, SessionId, StreamId, Version,
 };
 use std::io;
 use std::path::PathBuf;
@@ -123,7 +123,9 @@ pub(crate) struct ClientWriter<W> {
     pub(crate) dropped_input: AtomicBool,
     /// Suppresses a repaint storm: each request costs a server generation and
     /// a full screen, so one lost datagram must not ask once per frame behind.
-    repaint_outstanding: AtomicBool,
+    /// When it was asked, because the answer is a screen nothing retransmits:
+    /// a request that outlives [`REPAINT_PATIENCE`] stops standing for the next.
+    repaint_outstanding: Mutex<Option<Instant>>,
     /// Counted up on every sink change, so a resend thread waking after an
     /// upgrade does not retransmit against a link that is no longer current.
     link_epoch: AtomicU64,
@@ -180,6 +182,10 @@ pub(crate) enum Progress {
     /// It repeated again, and the front has already gone out for it.
     Repeated,
 }
+
+/// How long one repaint request stands for the next. Past the server's own
+/// resend of an unanswered screen, so the two do not both pay for one loss.
+const REPAINT_PATIENCE: Duration = Duration::from_secs(3);
 
 pub(crate) const INITIAL_RESEND: Duration = Duration::from_millis(250);
 
@@ -464,7 +470,7 @@ impl<W: FrameSink> ClientWriter<W> {
             resend_wake,
             close_requested: AtomicBool::new(false),
             dropped_input: AtomicBool::new(false),
-            repaint_outstanding: AtomicBool::new(false),
+            repaint_outstanding: Mutex::new(None),
             link_epoch: AtomicU64::new(0),
         }
     }
@@ -611,8 +617,15 @@ impl<W: FrameSink> ClientWriter<W> {
 
     pub(crate) fn request_repaint(&self) -> Result<(), ClientError> {
         // The screen a request in flight will bring answers this one too.
-        if self.repaint_outstanding.swap(true, Ordering::AcqRel) {
-            return Ok(());
+        {
+            let mut asked = self
+                .repaint_outstanding
+                .lock()
+                .map_err(|_| io::Error::other("repaint lock poisoned"))?;
+            if asked.is_some_and(|at| at.elapsed() < REPAINT_PATIENCE) {
+                return Ok(());
+            }
+            *asked = Some(Instant::now());
         }
         let mut state = self.lock()?;
         if state
@@ -624,8 +637,16 @@ impl<W: FrameSink> ClientWriter<W> {
         Ok(())
     }
 
+    /// As if the request in flight had been asked `ago`.
+    #[cfg(test)]
+    pub(crate) fn repaint_asked(&self, ago: Duration) {
+        *self.repaint_outstanding.lock().expect("repaint lock") = Instant::now().checked_sub(ago);
+    }
+
     pub(crate) fn repaint_arrived(&self) {
-        self.repaint_outstanding.store(false, Ordering::Release);
+        if let Ok(mut asked) = self.repaint_outstanding.lock() {
+            *asked = None;
+        }
     }
 
     /// Moving the receive window only on a `Pong` caps datagram passthrough at
@@ -779,8 +800,9 @@ impl<W: FrameSink> ClientWriter<W> {
 pub(crate) struct Checkpoint {
     pub(crate) path: Option<PathBuf>,
     last_write: Instant,
-    /// Kept so writing this session's position does not forget them.
-    pub(crate) others: Vec<ReconnectState>,
+    /// The session this client asked to resume and was told is gone, so the
+    /// file stops naming it.
+    pub(crate) gone: Option<SessionId>,
 }
 
 impl Checkpoint {
@@ -803,7 +825,7 @@ impl Checkpoint {
             last_write: Instant::now()
                 .checked_sub(Self::INTERVAL)
                 .unwrap_or_else(Instant::now),
-            others: Vec::new(),
+            gone: None,
         }
     }
 
@@ -828,10 +850,7 @@ impl Checkpoint {
         };
         // Newest first: the session this client is running is the one the next
         // bare `brd <destination>` should reattach to.
-        let mut sessions = Vec::with_capacity(self.others.len() + 1);
-        sessions.push(*state);
-        sessions.extend_from_slice(&self.others);
-        match save_sessions(path, &sessions) {
+        match remember_session(path, state, self.gone) {
             Ok(()) => self.last_write = Instant::now(),
             Err(error) => {
                 eprintln!("[brd] no resume state: {error}");

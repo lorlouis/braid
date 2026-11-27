@@ -147,12 +147,11 @@ impl SessionActor {
                 log!("the shell refused the grid its clients asked for");
             }
             refusing = refused;
-            let event = match rx.recv_timeout(self.deadline()) {
+            let event = match self.receive(rx) {
                 Ok(event) => event,
                 // A tick that ends the session has already said why.
-                Err(NoEvent::Timeout) if self.ticked() == Turn::Stop => break,
-                Err(NoEvent::Timeout) => continue,
-                Err(NoEvent::Disconnected) => break,
+                Err(Turn::Stop) => break,
+                Err(Turn::Continue) => continue,
             };
             let stop = match event {
                 ActorEvent::Attach {
@@ -336,6 +335,35 @@ impl SessionActor {
                 cols: grid.cols.min(size.cols),
                 rows: grid.rows.min(size.rows),
             })
+    }
+
+    /// The next event, or what the clock did instead of one.
+    fn receive(&mut self, rx: &MailboxReceiver) -> Result<ActorEvent, Turn> {
+        // A mailbox that never empties must not postpone what the clock owes:
+        // `recv_timeout` hands back a queued event before it reads the time.
+        if self.deadline().is_zero() && self.ticked() == Turn::Stop {
+            return Err(Turn::Stop);
+        }
+        match rx.recv_timeout(self.deadline()) {
+            Ok(event) => Ok(event),
+            Err(NoEvent::Timeout) => Err(self.ticked()),
+            Err(NoEvent::Disconnected) => Err(Turn::Stop),
+        }
+    }
+
+    /// Send one client a whole screen on a generation of its own: nothing it
+    /// holds is a base any more. A session with no terminal has none to send.
+    fn restate(&mut self, id: AttachmentId, index: usize) -> Result<(), ServerError> {
+        let Some(terminal) = self.terminal.as_ref() else {
+            return Ok(());
+        };
+        let mark = terminal.deferred.mark();
+        let generation = self.next_generation();
+        let rows = self.size.rows;
+        let attachment = &mut self.attachments[index];
+        attachment.restart(generation, rows);
+        attachment.begin_sync(mark);
+        self.repaint(Painted::One(id))
     }
 
     /// Fit the shell and the emulator to the smallest attached terminal, and
@@ -576,8 +604,15 @@ impl SessionActor {
             ClientMessage::Resize { seq, size } => {
                 match self.attachments[index].stream.admit(seq) {
                     Admission::Fresh => {
+                        let grid = self.size;
                         self.attachments[index].size = size;
                         if self.regrid() {
+                            // A window that moved without moving the grid still
+                            // reflowed every row its own terminal holds, and no
+                            // other client's screen says so.
+                            if self.size == grid && self.restate(id, index).is_err() {
+                                return self.reject(id, RejectReason::Internal);
+                            }
                             self.ack(id, seq);
                         } else {
                             // Charged to the attachment: ending the session
@@ -595,18 +630,12 @@ impl SessionActor {
                 }
             }
             ClientMessage::RequestRepaint { seq } => {
-                let Some(terminal) = self.terminal.as_ref() else {
+                if self.terminal.is_none() {
                     return self.ignore(id, index, seq);
-                };
-                let mark = terminal.deferred.mark();
+                }
                 match self.attachments[index].stream.admit(seq) {
                     Admission::Fresh => {
-                        let generation = self.next_generation();
-                        let rows = self.size.rows;
-                        let attachment = &mut self.attachments[index];
-                        attachment.restart(generation, rows);
-                        attachment.begin_sync(mark);
-                        if self.repaint(Painted::One(id)).is_err() {
+                        if self.restate(id, index).is_err() {
                             return self.reject(id, RejectReason::Internal);
                         }
                         self.ack(id, seq);
@@ -641,6 +670,11 @@ impl SessionActor {
                 let attachment = &mut self.attachments[index];
                 attachment.link.answered(token);
                 attachment.consume(consumed);
+                if attachment.fell_behind(token, consumed)
+                    && let Some(terminal) = self.terminal.as_ref()
+                {
+                    attachment.begin_sync(terminal.deferred.mark());
+                }
             }
             // Unsequenced: a window update behind a journal measures the journal.
             ClientMessage::Consumed { off } => self.attachments[index].consume(off),
@@ -916,7 +950,15 @@ impl SessionActor {
             return Ok(Turn::Stop);
         }
         let mut gone: Vec<AttachmentId> = Vec::new();
+        let offset = self.offset;
+        let mark = self
+            .terminal
+            .as_ref()
+            .map(|terminal| terminal.deferred.mark());
         for attachment in &mut self.attachments {
+            if let Some(mark) = mark {
+                attachment.resend_overdue(mark);
+            }
             if attachment.sink.is_closed() {
                 // Nothing else will wake this session about a dead writer.
                 gone.push(attachment.id);
@@ -924,6 +966,7 @@ impl SessionActor {
                 log!("attachment stopped answering; dropping it");
                 gone.push(attachment.id);
             } else if let Some(token) = attachment.link.probe(now) {
+                attachment.probed(token, offset);
                 let echo_ack = attachment.stream.echo_ack(now);
                 // Read after `probe`: what this `Ping` promises is the interval
                 // that scheduled it, and the idle backoff only moves on the
@@ -2723,6 +2766,34 @@ mod tests {
             "the resize was never admitted, so what follows proves nothing"
         );
         assert_eq!(grid(&handle), smaller);
+
+        handle.tx.send(kill()).expect("close test PTY");
+    }
+
+    /// The window's own emulator reflowed every row it holds, and the grid not
+    /// moving means no other path sends this client a screen.
+    #[test]
+    fn a_resize_that_leaves_the_grid_alone_still_repaints_the_window_that_moved() {
+        let handle = test_session();
+        let id = next_attachment();
+        let output = attach_client(&handle, id, client(1), AttachKind::New);
+        assert!(writes_settle(&output));
+        let before = output.latest_screen(Duration::ZERO);
+        send(
+            &handle,
+            id,
+            ClientMessage::Resize {
+                seq: CmdSeq::first(),
+                size: grid(&handle),
+            },
+        );
+        assert!(
+            settles(Duration::from_secs(3), || {
+                let after = output.latest_screen(Duration::ZERO);
+                after.is_some() && after != before
+            }),
+            "a window that moved under an unchanged grid was left as it reflowed"
+        );
 
         handle.tx.send(kill()).expect("close test PTY");
     }

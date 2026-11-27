@@ -12,7 +12,7 @@ use crate::log::log;
 use crate::outbound::{ClientWriter, Link};
 use crate::state::{CLIENT_ID, ReconnectState};
 use crate::transport::{Auth, Outbox, SshTransport, TransportError};
-use crate::{ClientError, Indicator, Reconnected, Reopen, Upgraded, reconnect, upgrade};
+use crate::{ClientError, Indicator, Reconnected, Reopen, Stall, Upgraded, reconnect, upgrade};
 use braid_proto::{
     ByteOff, ClientMessage, CmdSeq, DatagramOffer, DetachReason, MAX_FRAME, RejectReason,
     ServerMessage, Version, VersionRange, read_frame, write_message,
@@ -407,7 +407,7 @@ fn signals(input: &Arc<ClientWriter<Link>>) -> Result<(), ClientError> {
 /// outlives suspends measured in hours.
 struct Quiet<W> {
     out: RefCell<W>,
-    said: Cell<Option<bool>>,
+    said: Cell<Option<(bool, Stall)>>,
 }
 
 impl<W: Write> Quiet<W> {
@@ -420,20 +420,24 @@ impl<W: Write> Quiet<W> {
 }
 
 impl<W: Write> Indicator for Quiet<W> {
-    fn waiting(&self, since: Duration, dropped: bool) -> Result<(), ClientError> {
-        if self.said.get() == Some(dropped) {
+    fn waiting(&self, since: Duration, dropped: bool, stall: Stall) -> Result<(), ClientError> {
+        if self.said.get() == Some((dropped, stall)) {
             return Ok(());
         }
-        self.said.set(Some(dropped));
+        self.said.set(Some((dropped, stall)));
         let lost = if dropped {
             ", and input was dropped"
         } else {
             ""
         };
+        let refused = match stall {
+            Stall::Link => "",
+            Stall::Credentials => "; ssh was refused, check your key or agent",
+        };
         let seconds = since.as_secs();
         writeln!(
             self.out.borrow_mut(),
-            "[brd] link down {seconds}s ago; reconnecting{lost}"
+            "[brd] link down {seconds}s ago; reconnecting{lost}{refused}"
         )?;
         Ok(())
     }
@@ -559,7 +563,7 @@ mod tests {
         let quiet = Quiet::new(Vec::new());
         for tick in 0..30 {
             quiet
-                .waiting(Duration::from_secs(tick), false)
+                .waiting(Duration::from_secs(tick), false, Stall::Link)
                 .expect("the line is written");
         }
         let one_disconnect = said(&quiet);
@@ -571,13 +575,13 @@ mod tests {
 
         quiet.clear().expect("nothing to clear");
         quiet
-            .waiting(Duration::from_secs(1), false)
+            .waiting(Duration::from_secs(1), false, Stall::Link)
             .expect("the line is written");
         assert_eq!(said(&quiet).lines().count(), 2);
 
         // The flag the line carries is part of the state it reports.
         quiet
-            .waiting(Duration::from_secs(2), true)
+            .waiting(Duration::from_secs(2), true, Stall::Link)
             .expect("the line is written");
         let dropped = said(&quiet);
         assert_eq!(dropped.lines().count(), 3);

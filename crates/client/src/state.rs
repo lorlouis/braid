@@ -192,6 +192,48 @@ pub(crate) fn save_sessions(path: &Path, sessions: &[ReconnectState]) -> io::Res
     fs::rename(&staging, path)
 }
 
+/// Put `state` at the head of what `path` remembers, beside every other session
+/// the file holds *now* rather than the ones this process read when it started:
+/// a second client's session written since would otherwise be erased by this
+/// one's next checkpoint, leaving a live shell no capability names.
+///
+/// `gone` is the session this client asked for and the daemon no longer holds.
+pub(crate) fn remember_session(
+    path: &Path,
+    state: &ReconnectState,
+    gone: Option<SessionId>,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("state file has no directory"))?;
+    private_state_dir(parent)?;
+    // Held across the read and the rename, or two clients checkpointing at once
+    // each write back a list missing the other. Resuming is an optimisation, so
+    // a lock that cannot be taken costs the exclusion and not the write.
+    let _exclusive = lock_sessions(path);
+    let mut sessions = vec![*state];
+    sessions.extend(
+        load_sessions(path)?
+            .into_iter()
+            .filter(|other| other.session_id != state.session_id && Some(other.session_id) != gone),
+    );
+    save_sessions(path, &sessions)
+}
+
+/// A sibling file rather than the state file itself, which every write replaces.
+fn lock_sessions(path: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.with_extension("lock"))
+        .ok()?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).ok()?;
+    Some(file)
+}
+
 pub(crate) fn load_sessions(path: &Path) -> io::Result<Vec<ReconnectState>> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let mut file = match fs::File::open(path) {

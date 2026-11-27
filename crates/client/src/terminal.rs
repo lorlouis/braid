@@ -3,11 +3,11 @@
 //! The user's terminal. The panic hook goes on before `tcsetattr`, and every
 //! way out of raw mode comes back through [`restore_terminal`].
 
-use crate::ClientError;
 use crate::predict::{Prediction, Predictor, Repair, Typing};
 use crate::render::{
     ANSI_SYNC_END, Assembled, PartMismatch, Predictions, RESET_TAIL, Screen, StatusLine,
 };
+use crate::{ClientError, Stall};
 use braid_proto::{CmdSeq, GridSize, InputCue, ScreenPart};
 use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
@@ -198,11 +198,12 @@ impl<W: Write> Display<W> {
         size: GridSize,
         elapsed: Duration,
         dropped: bool,
+        stall: Stall,
     ) -> io::Result<()> {
         let cursor = self.screen.confirmed().and_then(|screen| screen.cursor);
         self.screen.end_frame(&mut self.out)?;
         self.status
-            .show(&mut self.out, size, cursor, elapsed, dropped)
+            .show(&mut self.out, size, cursor, elapsed, dropped, stall)
     }
 
     pub fn status_clear(&mut self) -> io::Result<()> {

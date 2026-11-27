@@ -3,6 +3,7 @@
 //! Server screen to terminal bytes. Style arrives as typed runs and is
 //! rendered into SGR here, so row text can never carry an escape through.
 
+use crate::Stall;
 use braid_proto::screen::MAX_CLUSTER_BYTES;
 use braid_proto::{
     ByteOff, CellStyle, CursorShape, EXCLUSIVE_MASK, EXCLUSIVE_MODES, Generation, GridSize,
@@ -1812,11 +1813,15 @@ impl StatusLine {
         cursor: Option<(u16, u16)>,
         elapsed: Duration,
         dropped: bool,
+        stall: Stall,
     ) -> io::Result<()> {
         let mut text = format!(
             "[brd] disconnected {}s ago \u{2014} Ctrl-] . to quit",
             elapsed.as_secs()
         );
+        if stall == Stall::Credentials {
+            text.push_str(" \u{2014} ssh was refused, retrying: check your key or agent");
+        }
         if dropped {
             text.push_str(" \u{2014} input buffer full, keystrokes dropped");
         }
@@ -2882,6 +2887,7 @@ mod tests {
                 Some((7, 3)),
                 Duration::from_secs(47),
                 false,
+                Stall::Link,
             )
             .unwrap();
         let rendered = String::from_utf8(std::mem::take(&mut output)).unwrap();
@@ -2923,10 +2929,35 @@ mod tests {
                 None,
                 Duration::from_secs(1),
                 true,
+                Stall::Link,
             )
             .unwrap();
         let rendered = String::from_utf8(output).unwrap();
         assert!(rendered.contains("keystrokes dropped"), "{rendered:?}");
+        assert!(!rendered.contains("refused"), "{rendered:?}");
+    }
+
+    /// A reconnect `ssh` refuses is retried, so the wait has to name the one
+    /// cause only the user can remove.
+    #[test]
+    fn the_status_line_says_when_ssh_is_being_refused() {
+        let mut output = Vec::new();
+        let mut status = StatusLine::new();
+        status
+            .show(
+                &mut output,
+                GridSize {
+                    cols: 120,
+                    rows: 24,
+                },
+                None,
+                Duration::from_secs(1),
+                false,
+                Stall::Credentials,
+            )
+            .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("ssh was refused"), "{rendered:?}");
     }
 
     /// The fast path and the per-byte path must be indistinguishable: a scanner

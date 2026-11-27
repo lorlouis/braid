@@ -27,6 +27,7 @@ SUITES = [
     "probe_query.py",
     "probe_forward.py",
     "probe_headless.py",
+    "probe_tail.py",
 ]
 
 # Seconds one suite may take before it is called hung.

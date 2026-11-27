@@ -77,6 +77,9 @@ pub struct ScreenLedger {
     /// The rows a delta is a difference against.
     confirmed_rows: Vec<RowFrame>,
     pending: Option<(Generation, ScreenVersion)>,
+    /// Whether the client still holds the screen in flight as sent: byte-stream
+    /// output delivered behind it leaves rows no ledger here describes.
+    pending_is_base: bool,
     /// The rows the screen in flight leaves the client holding, promoted on
     /// confirm: the frame verbatim, since whole rows, bands and spans all
     /// reconstruct the frame exactly from the base they name.
@@ -119,6 +122,7 @@ impl ScreenLedger {
             confirmed: None,
             confirmed_rows: Vec::new(),
             pending: None,
+            pending_is_base: false,
             pending_rows: Vec::new(),
             damage: RowMask::default(),
             in_flight_damage: RowMask::default(),
@@ -146,6 +150,16 @@ impl ScreenLedger {
         self.damage = RowMask::filled(rows);
         self.in_flight_damage.reset(rows);
         self.sent_unconfirmed.reset(rows);
+    }
+
+    /// The client was handed byte-stream output, so its rows are no longer the
+    /// ones any screen left it with: the next screen is whole, and the one in
+    /// flight confirms without becoming a base.
+    pub fn diverge(&mut self) {
+        self.confirmed = None;
+        self.confirmed_rows.clear();
+        self.confirmed_hashes.clear();
+        self.pending_is_base = false;
     }
 
     /// Decide what to send for `frame`, record it as sent under the header's
@@ -178,6 +192,7 @@ impl ScreenLedger {
             }
         }
         self.pending = Some((header.generation, header.version));
+        self.pending_is_base = true;
         // Moved rather than cloned: a derived `clone_from` is one allocation a
         // frame, thirty a second in the mode this exists for. The buffer
         // coming back is empty by construction.
@@ -315,6 +330,9 @@ impl ScreenLedger {
         self.pending = None;
         self.in_flight_damage.clear_all();
         self.sent_unconfirmed.clear_all();
+        if !self.pending_is_base {
+            return true;
+        }
         // The buffer the confirmed rows vacate becomes the next snapshot's,
         // which is what keeps a sync burst allocation-free.
         std::mem::swap(&mut self.confirmed_rows, &mut self.pending_rows);
@@ -803,6 +821,28 @@ mod tests {
         assert_eq!(plan.base, ScreenVersion::initial());
         assert_eq!(named_rows(plan), vec![3, 4]);
         assert_eq!(plan.scroll, None);
+    }
+
+    /// The byte stream moves the client's rows without telling the ledger, so a
+    /// delta against the last confirmed screen patches rows the client no
+    /// longer holds: a row that changed and changed back is never named.
+    #[test]
+    fn byte_stream_output_after_a_confirmation_costs_the_delta_base() {
+        let (mut ledger, screen) = confirmed(lines(0, 24));
+        ledger.diverge();
+        ledger.note_damage(&dirty(24, &[3]));
+        assert!(
+            plan_at(&mut ledger, &screen, second()).full,
+            "a row the stream changed on the client was diffed against the base"
+        );
+
+        // Output behind a screen still in flight: its answer retires it without
+        // promoting rows the client has since drawn over.
+        ledger.diverge();
+        assert!(ledger.confirm(Generation::initial(), second()));
+        assert!(!ledger.in_flight());
+        ledger.note_damage(&dirty(24, &[3]));
+        assert!(plan_at(&mut ledger, &screen, second().next()).full);
     }
 
     /// A screen from another generation is not this ledger's screen, however

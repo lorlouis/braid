@@ -211,6 +211,9 @@ impl ClientStream {
     }
 }
 
+/// Times one unanswered screen is sent again, each wait twice the last.
+const SCREEN_RESENDS: u32 = 4;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
     Passthrough,
@@ -240,6 +243,12 @@ pub(crate) struct Attachment {
     /// Read only on a datagram, where nothing else notices a client falling
     /// behind.
     pub(crate) consumed: ByteOff,
+    /// The probe that left behind a drained datagram sink, and the offset the
+    /// client had been sent up to: its answer naming less is a lost tail, which
+    /// no later chunk exists to reveal.
+    probed: Option<(u64, ByteOff)>,
+    /// Screens sent again for want of an answer since the last one confirmed.
+    unanswered: u32,
     /// Where this client's next screen starts carrying deferred sequences from.
     pub(crate) deferred_from: DeferMark,
     /// Where the screen the ledger holds carried up to. Retired on the
@@ -286,6 +295,8 @@ impl Attachment {
             last_repaint: now,
             repaint_pending: false,
             consumed: ByteOff::zero(),
+            probed: None,
+            unanswered: 0,
             deferred_from: DeferMark(0),
             deferred_sent: DeferMark(0),
             encode_failures: 0,
@@ -310,10 +321,57 @@ impl Attachment {
         }
     }
 
+    /// Note the probe about to leave. Only a datagram on the byte stream with
+    /// nothing queued has a tail that can be lost unseen: a stream delivers in
+    /// order, and a queued frame is behind the probe rather than lost.
+    pub(crate) fn probed(&mut self, token: u64, offset: ByteOff) {
+        let exposed = matches!(self.framing, Framing::Datagram { .. })
+            && self.mode == OutputMode::Passthrough
+            && self.sink.is_drained();
+        self.probed = exposed.then_some((token, offset));
+    }
+
+    /// Whether the answer to that probe says output sent before it never
+    /// arrived. Asked once: the screen this arms restates the position.
+    pub(crate) fn fell_behind(&mut self, token: u64, consumed: ByteOff) -> bool {
+        match self.probed {
+            Some((probed, offset)) if probed == token => {
+                self.probed = None;
+                self.mode == OutputMode::Passthrough && consumed.get() < offset.get()
+            }
+            _ => false,
+        }
+    }
+
+    /// How long until the screen in flight is sent again for want of an answer,
+    /// `None` when nothing will be: a repaint is armed anyway, or this client
+    /// has ignored [`SCREEN_RESENDS`] of them and only new output arms the next.
+    fn resend_hold(&self) -> Option<Duration> {
+        (self.ledger.in_flight() && !self.repaint_pending && self.unanswered < SCREEN_RESENDS).then(
+            || {
+                // Doubling, so a client that is alive and not answering costs a
+                // bounded handful of screens rather than one per timeout.
+                (self.link.ack_timeout() * (1 << self.unanswered))
+                    .saturating_sub(self.screen_sent_at.elapsed())
+            },
+        )
+    }
+
+    /// Arm the screen in flight again if it has gone unanswered past its
+    /// timeout. Nothing retransmits a screen, and a client that never assembled
+    /// the answer to its one request does not ask twice.
+    pub(crate) fn resend_overdue(&mut self, mark: DeferMark) {
+        if self.resend_hold().is_some_and(|hold| hold.is_zero()) {
+            self.unanswered += 1;
+            self.begin_sync(mark);
+        }
+    }
+
     /// Move this client onto a new byte-stream epoch: the generation, the
     /// ledger's base and whatever is in flight move together or not at all.
     pub(crate) fn regrid(&mut self, generation: Generation, rows: u16) {
         self.generation = generation;
+        self.unanswered = 0;
         self.ledger.invalidate(rows);
         self.ledger.release_in_flight();
         if self.mode == OutputMode::ScreenSent {
@@ -374,6 +432,7 @@ impl Attachment {
     pub(crate) fn confirm(&mut self, generation: Generation, version: ScreenVersion) {
         if self.ledger.confirm(generation, version) {
             self.deferred_from = self.deferred_sent;
+            self.unanswered = 0;
         }
     }
 
@@ -483,7 +542,12 @@ impl Attachment {
             self.link
                 .ping_interval()
                 .saturating_sub(self.link.last_probe.elapsed()),
-            self.repaint_pending.then(|| self.repaint_hold()),
+            if self.repaint_pending {
+                Some(self.repaint_hold())
+            } else {
+                // The wakeup `resend_overdue` is read on.
+                self.resend_hold()
+            },
         )
     }
 
@@ -545,6 +609,9 @@ impl Attachment {
             }
             offset = offset.checked_add(end - start).ok_or(SinkError::Unusable)?;
             start = end;
+        }
+        if !bytes.is_empty() {
+            self.ledger.diverge();
         }
         Ok(())
     }
@@ -1845,6 +1912,69 @@ mod tests {
         assert!(
             written_frames(&output, 2 * pieces),
             "the repaints never went out"
+        );
+    }
+
+    /// The last datagram of a burst leaves no later chunk to reveal the gap, so
+    /// the answer to a probe sent behind a drained sink is the only evidence.
+    #[test]
+    fn a_probe_answered_short_of_what_was_sent_arms_a_screen() {
+        let sent = ByteOff::from_u64(10);
+        let (mut attachment, _output) = datagram_attachment();
+        attachment.probed(1, sent);
+        assert!(
+            !attachment.fell_behind(2, ByteOff::zero()),
+            "another probe's answer"
+        );
+        assert!(attachment.fell_behind(1, ByteOff::from_u64(4)));
+        assert!(
+            !attachment.fell_behind(1, ByteOff::from_u64(4)),
+            "one probe armed two screens"
+        );
+        attachment.probed(3, sent);
+        assert!(
+            !attachment.fell_behind(3, sent),
+            "a client that has everything"
+        );
+
+        // A stream delivers in order: an answer short of the offset is output
+        // still on its way behind the probe.
+        let (mut stream, _output) = framed_attachment(Framing::Stream, GRID);
+        stream.probed(1, sent);
+        assert!(!stream.fell_behind(1, ByteOff::zero()));
+    }
+
+    /// Nothing retransmits a screen and the client asks once, so an unanswered
+    /// one is sent again - a bounded number of times, or a client that never
+    /// answers is repainted for as long as it is attached.
+    #[test]
+    fn an_unanswered_screen_is_armed_again_a_bounded_number_of_times() {
+        let (mut attachment, _output) = datagram_attachment();
+        let frame = test_frame(GRID, 0);
+        let mark = DeferMark(0);
+        let overdue = |attachment: &mut Attachment| {
+            attachment.screen_sent_at = Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .expect("the test clock is not at the epoch");
+            attachment.resend_overdue(mark);
+            std::mem::take(&mut attachment.repaint_pending)
+        };
+        assert!(!overdue(&mut attachment), "nothing is in flight");
+        for _ in 0..SCREEN_RESENDS {
+            assert!(repaint(&mut attachment, &frame).is_ok());
+            assert!(
+                overdue(&mut attachment),
+                "an unanswered screen was left alone"
+            );
+        }
+        assert!(repaint(&mut attachment, &frame).is_ok());
+        assert!(
+            !overdue(&mut attachment),
+            "a silent client is repainted for ever"
+        );
+        assert!(
+            attachment.deadline() > Duration::ZERO,
+            "a resend that will never be armed still wakes the actor"
         );
     }
 }

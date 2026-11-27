@@ -81,23 +81,17 @@ pub fn run_server() -> Result<(), ServerError> {
         };
         payload = next;
     }
-    // A question about the daemon's sessions is not a reason to start one; a
-    // search is the one message worth answering out of an empty host.
-    let searching = matches!(
-        ClientMessage::decode(&payload, Version::MANAGEMENT),
-        Ok(ClientMessage::Search { .. })
-    );
-    let stream = if searching {
-        let Some(stream) = connect_daemon()? else {
-            let empty = ServerMessage::SearchResults {
-                matches: Vec::new(),
+    // A question about the daemon's sessions is not a reason to start one: a
+    // host holding nothing answers for itself.
+    let stream = match unheld(&payload) {
+        Some(empty) => {
+            let Some(stream) = connect_daemon()? else {
+                write_message(&mut stdout, &empty.encode(Version::MANAGEMENT)?)?;
+                return Ok(());
             };
-            write_message(&mut stdout, &empty.encode(Version::MANAGEMENT)?)?;
-            return Ok(());
-        };
-        stream
-    } else {
-        connect_or_start_daemon()?
+            stream
+        }
+        None => connect_or_start_daemon()?,
     };
     let mut to_daemon = stream.try_clone()?;
     let mut from_daemon = stream;
@@ -124,36 +118,66 @@ pub fn run_server() -> Result<(), ServerError> {
     Ok(())
 }
 
+/// What a host with no daemon answers a management question with, or `None`
+/// for a frame that opens a session and so is worth starting one for.
+fn unheld(payload: &[u8]) -> Option<ServerMessage> {
+    match ClientMessage::decode(payload, Version::MANAGEMENT).ok()? {
+        ClientMessage::Search { .. } => Some(ServerMessage::SearchResults {
+            matches: Vec::new(),
+        }),
+        ClientMessage::ListNames | ClientMessage::RenameSession { .. } => {
+            Some(ServerMessage::SessionNames { names: Vec::new() })
+        }
+        _ => None,
+    }
+}
+
 /// Put the address the client actually reached into the daemon's offer: the
 /// daemon holds one socket and no idea which of this host's addresses a session
 /// arrived on, and this process is the only part of the system sshd told.
 ///
 /// Read at this build's newest and rewritten at the version the daemon
 /// negotiated — this process is never older than the daemon it fronts — and
-/// anything that is not a `Hello` is relayed byte for byte, undecoded.
+/// anything that greets no session is relayed byte for byte, undecoded.
 fn addressed_offer(response: Vec<u8>) -> Vec<u8> {
-    let Ok(ServerMessage::Hello {
-        version,
-        size,
-        session_id,
-        capability,
-        offer: Some(offer),
-    }) = ServerMessage::decode(&response, Version::LOCAL)
-    else {
-        return response;
+    let address =
+        |offer: DatagramOffer| ssh_local_address().map(|ip| DatagramOffer { ip, ..offer });
+    let (version, refilled) = match ServerMessage::decode(&response, Version::LOCAL) {
+        Ok(ServerMessage::Hello {
+            version,
+            size,
+            session_id,
+            capability,
+            offer: Some(offer),
+        }) => (
+            version,
+            ServerMessage::Hello {
+                version,
+                size,
+                session_id,
+                capability,
+                offer: address(offer),
+            },
+        ),
+        Ok(ServerMessage::HelloForward {
+            version,
+            session_id,
+            capability,
+            offer: Some(offer),
+        }) => (
+            version,
+            ServerMessage::HelloForward {
+                version,
+                session_id,
+                capability,
+                offer: address(offer),
+            },
+        ),
+        _ => return response,
     };
-    let offer = ssh_local_address().map(|ip| DatagramOffer { ip, ..offer });
-    let refilled = ServerMessage::Hello {
-        version,
-        size,
-        session_id,
-        capability,
-        offer,
-    }
-    .encode(version);
     // `encode` produces a whole frame; this function traffics in payloads,
     // because the caller writes the length prefix itself.
-    match refilled {
+    match refilled.encode(version) {
         Ok(frame) if frame.len() > FRAME_LENGTH_PREFIX => frame[FRAME_LENGTH_PREFIX..].to_vec(),
         _ => response,
     }
@@ -380,6 +404,37 @@ fn connect_or_start_daemon() -> Result<UnixStream, ServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `brd ls` asks for names second, on the connection its first question
+    /// left open: falling through to the session path started a daemon on a
+    /// host that held nothing, to answer that it held nothing.
+    #[test]
+    fn a_question_about_sessions_is_answered_without_a_daemon() {
+        let asked = |message: ClientMessage| {
+            let frame = message
+                .encode(Version::MANAGEMENT)
+                .expect("a small message");
+            unheld(&frame[FRAME_LENGTH_PREFIX..])
+        };
+        assert!(matches!(
+            asked(ClientMessage::ListNames),
+            Some(ServerMessage::SessionNames { names }) if names.is_empty()
+        ));
+        assert!(matches!(
+            asked(ClientMessage::Search {
+                pattern: "needle".into(),
+                limit: 1,
+            }),
+            Some(ServerMessage::SearchResults { matches }) if matches.is_empty()
+        ));
+        assert!(
+            asked(ClientMessage::Detach {
+                seq: braid_proto::CmdSeq::first(),
+            })
+            .is_none(),
+            "a frame that is no question was answered instead of relayed"
+        );
+    }
 
     /// The daemon does not know which of this host's addresses a client
     /// reached; the relay sshd started is the only part of the system told.
